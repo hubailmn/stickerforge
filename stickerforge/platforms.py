@@ -12,9 +12,10 @@ from yt_dlp import YoutubeDL
 from yt_dlp.networking import Request, Response
 from yt_dlp.networking.exceptions import HTTPError, TransportError
 from yt_dlp.utils import DownloadError
+from yt_dlp.utils.networking import HTTPHeaderDict
 
 from . import config, video
-from .fetcher import FetchError, MAX_REDIRECTS, _guard_host, _read_capped, fetch
+from .fetcher import FetchError, MAX_REDIRECTS, _guard_host, _read_capped, fetch, fetch_chunked
 
 PLATFORMS = ("youtube.com", "youtu.be", "vimeo.com", "tiktok.com", "instagram.com",
              "twitter.com", "x.com", "reddit.com", "redd.it", "facebook.com", "fb.watch")
@@ -48,7 +49,10 @@ class GuardedYoutubeDL(YoutubeDL):
         if self.request_count > 80 or time.monotonic() > self.deadline:
             raise TransportError("Platform lookup timed out; upload the file instead.")
         url, method, data = req.url, req.method, req.data
-        headers = dict(req.headers)
+        # Match yt-dlp's transport semantics: extractor headers override browser
+        # defaults case-insensitively, and extractor cookies survive between calls.
+        headers = dict(HTTPHeaderDict(self.params["http_headers"], req.headers))
+        self.session.cookies = req.extensions.get("cookiejar", self.cookiejar)
         try:
             for _ in range(MAX_REDIRECTS + 1):
                 parsed = urlparse(url)
@@ -99,8 +103,11 @@ def fetch_media(url: str, *, audio=False) -> bytes:
         blobs = []
         remaining = config.MAX_DOWNLOAD_BYTES
         for item in formats:
-            blob = fetch(item["url"], allow_local=False, max_bytes=remaining,
-                         headers=item.get("http_headers") or info.get("http_headers"))
+            headers = item.get("http_headers") or info.get("http_headers")
+            if (item.get("downloader_options") or {}).get("http_chunk_size"):
+                blob = fetch_chunked(item["url"], max_bytes=remaining, headers=headers)
+            else:
+                blob = fetch(item["url"], allow_local=False, max_bytes=remaining, headers=headers)
             remaining -= len(blob)
             blobs.append(blob)
         if len(blobs) == 1:

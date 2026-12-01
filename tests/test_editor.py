@@ -11,6 +11,7 @@ from unittest import mock
 from PIL import Image
 
 from stickerforge import platforms, video
+from stickerforge import fetcher
 from stickerforge.converter import convert
 from stickerforge.fetcher import FetchError
 from stickerforge.web import create_app
@@ -152,6 +153,51 @@ class EditorTests(unittest.TestCase):
 
 
 class PlatformTests(unittest.TestCase):
+    def test_chunked_download_joins_contiguous_ranges(self):
+        first = FakeResponse(status=206, body=b"abc")
+        first.headers["Content-Range"] = "bytes 0-2/6"
+        second = FakeResponse(status=206, body=b"def")
+        second.headers["Content-Range"] = "bytes 3-5/6"
+        session = mock.Mock()
+        session.get.side_effect = [first, second]
+        with mock.patch.object(fetcher, "_session", return_value=session):
+            self.assertEqual(fetcher.fetch_chunked("http://93.184.216.34/video", chunk_size=3), b"abcdef")
+        self.assertEqual([call.kwargs["headers"]["Range"] for call in session.get.call_args_list], ["bytes=0-2", "bytes=3-5"])
+
+    def test_chunked_download_handles_ignored_and_invalid_ranges(self):
+        session = mock.Mock()
+        session.get.return_value = FakeResponse(body=b"whole-file")
+        with mock.patch.object(fetcher, "_session", return_value=session):
+            self.assertEqual(fetcher.fetch_chunked("http://93.184.216.34/video", chunk_size=3), b"whole-file")
+            self.assertEqual(session.get.call_count, 1)
+        for value in ("bytes 1-3/6", "bytes 0-2/1000", "invalid"):
+            response = FakeResponse(status=206, body=b"abc")
+            response.headers["Content-Range"] = value
+            session.get.return_value = response
+            with mock.patch.object(fetcher, "_session", return_value=session), self.assertRaises(FetchError):
+                fetcher.fetch_chunked("http://93.184.216.34/video", max_bytes=10, chunk_size=3)
+
+    def test_extractor_chunking_preference_is_honored(self):
+        with mock.patch.object(platforms, "GuardedYoutubeDL") as downloader, mock.patch.object(platforms, "fetch_chunked", return_value=b"video") as fetch:
+            downloader.return_value.__enter__.return_value.extract_info.return_value = dict(
+                url="https://cdn.example/video.mp4", downloader_options=dict(http_chunk_size=10485760))
+            self.assertEqual(platforms.fetch_media("https://youtube.com/watch?v=abc"), b"video")
+            fetch.assert_called_once_with("https://cdn.example/video.mp4", max_bytes=50 * 1024 * 1024, headers=None)
+
+    def test_extractor_preserves_default_headers_and_cookie_session(self):
+        from yt_dlp.networking import Request
+        with platforms.GuardedYoutubeDL(dict(quiet=True, http_headers={
+            "User-Agent": "browser-default", "Accept-Language": "en-US,en"
+        })) as downloader:
+            with mock.patch.object(downloader.session, "request", return_value=FakeResponse(body=b"metadata")) as request:
+                downloader.urlopen("http://93.184.216.34/metadata")
+                headers = request.call_args.kwargs["headers"]
+                self.assertEqual(headers["User-Agent"], "browser-default")
+                self.assertEqual(headers["Accept-Language"], "en-US,en")
+                self.assertIs(downloader.session.cookies, downloader.cookiejar)
+                downloader.urlopen(Request("http://93.184.216.34/player", headers={"user-agent": "extractor-client"}))
+                self.assertEqual(request.call_args.kwargs["headers"]["User-Agent"], "extractor-client")
+
     def test_platform_names_do_not_match_spoofed_hosts(self):
         self.assertTrue(platforms.is_platform("https://www.youtube.com/watch?v=abc"))
         self.assertFalse(platforms.is_platform("https://youtube.com.attacker.test/video"))

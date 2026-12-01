@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 import socket
 import threading
 from urllib.parse import unquote, urljoin, urlparse
@@ -57,7 +58,8 @@ def _read_local(path: str, max_bytes: int) -> bytes:
         return handle.read()
 
 
-def _get_following_redirects(source: str, timeout: int, max_bytes: int, headers=None) -> bytes:
+def _get_following_redirects(source: str, timeout: int, max_bytes: int, headers=None,
+                             return_metadata=False):
     """GET with redirects followed manually so every hop passes the host guard.
 
     requests' automatic redirects would let a public URL bounce the server into
@@ -91,8 +93,39 @@ def _get_following_redirects(source: str, timeout: int, max_bytes: int, headers=
                 continue
             if response.status_code >= 400:
                 raise FetchError(f"HTTP {response.status_code} for {source}")
-            return _read_capped(response, max_bytes, source)
+            data = _read_capped(response, max_bytes, source)
+            if return_metadata:
+                return data, response.status_code, response.headers
+            return data
     raise FetchError(f"too many redirects: {source}")
+
+
+def fetch_chunked(source: str, *, max_bytes=config.MAX_DOWNLOAD_BYTES, headers=None,
+                  chunk_size=1024 * 1024) -> bytes:
+    """Honor extractor-requested HTTP chunking without duplicating ignored ranges."""
+    parts = []
+    offset = 0
+    while offset < max_bytes:
+        end = min(offset + chunk_size, max_bytes) - 1
+        data, status, response_headers = _get_following_redirects(
+            source, config.FETCH_TIMEOUT, max_bytes - offset,
+            {**(headers or {}), "Range": f"bytes={offset}-{end}"}, return_metadata=True,
+        )
+        if status == 200 and offset == 0:
+            return data  # Some hosts ignore Range and send the complete file.
+        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response_headers.get("Content-Range", ""))
+        if status != 206 or not match:
+            raise FetchError("Media server did not return a valid byte range.")
+        first, last, total = map(int, match.groups())
+        if total > max_bytes:
+            raise FetchError(f"remote file exceeds {max_bytes} bytes: {source}")
+        if first != offset or last > end or last >= total or last - first + 1 != len(data):
+            raise FetchError("Media server returned an unexpected byte range.")
+        parts.append(data)
+        offset += len(data)
+        if offset == total:
+            return b"".join(parts)
+    raise FetchError(f"remote file exceeds {max_bytes} bytes: {source}")
 
 
 def _read_capped(response: requests.Response, max_bytes: int, source: str) -> bytes:
