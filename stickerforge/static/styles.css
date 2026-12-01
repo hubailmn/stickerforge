@@ -312,3 +312,33 @@ body {
 .pack-row-title { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pack-row-sub { font-size: 11px; color: var(--muted); }
 .mini.link { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; color: var(--ink); }
+
+/* Inline video editor follows the existing green, task-first source workflow. */
+[hidden] { display: none !important; }
+.panel, .src-card { min-width: 0; }
+.format-note { font-size: 13px; line-height: 1.55; padding: 12px; background: #eefaf5; border: 1px solid #cfe8e2; border-radius: 9px; }
+.format-note strong { display: block; margin-bottom: 4px; }
+.editor-hint { font-size: 12px; line-height: 1.5; color: #475569; margin: 8px 0 12px; overflow-wrap: anywhere; }
+.clip-editor { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 16px; }
+.clip-editor .field { margin-top: 12px; }
+.field select { font: inherit; width: 100%; padding: 9px; border: 1px solid var(--line); border-radius: 9px; background: #fff; color: var(--ink); }
+.editor-slider { display: flex; align-items: center; gap: 10px; font-size: 12px; margin: 12px 0; }
+.editor-slider > span { flex: 0 0 108px; }
+.editor-slider input { flex: 1; min-width: 0; accent-color: var(--wa-green); }
+.editor-slider output { flex: 0 0 38px; text-align: right; font-variant-numeric: tabular-nums; }
+.crop-stage { position: relative; overflow: hidden; background: #0b141a; border-radius: 8px; }
+.crop-stage .src-video { height: 100%; max-height: none; border-radius: 0; object-fit: contain; }
+.crop-frame { position: absolute; border: 2px dashed #fff; pointer-events: none; }
+.trim-val { width: 68px; min-height: 28px; border: 1px solid var(--line); border-radius: 5px; background: #fff; color: var(--ink); padding: 3px; }
+.custom-audio audio, .clip-result video { display: block; width: 100%; margin: 12px 0; }
+.clip-result video { max-height: 320px; background: #0b141a; border-radius: 8px; }
+.clip-download { display: block; text-align: center; text-decoration: none; font-size: 13px; }
+.phone { max-width: 100%; }
+button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid var(--wa-dark); outline-offset: 3px; }
+::selection { background: #c3ecdc; color: #075e54; }
+@media (max-width: 480px) {
+  .layout { padding: 12px; gap: 12px; }
+  .panel { padding: 14px; }
+  .row { flex-wrap: wrap; }
+  .row .field { min-width: 100px; }
+}

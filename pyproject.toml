@@ -7,13 +7,14 @@ name = "stickerforge"
 version = "1.0.0"
 description = "Build WhatsApp sticker packs (.wastickers) from GIFs and images"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
     "Pillow>=10.0",
     "Flask>=3.0",
     "requests>=2.31",
     "imageio-ffmpeg>=0.5",
+    "yt-dlp>=2026.1.1",
 ]
 
 [project.optional-dependencies]

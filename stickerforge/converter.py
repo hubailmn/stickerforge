@@ -354,6 +354,7 @@ def _convert_video(
     trim_start: Optional[float],
     trim_end: Optional[float],
     fps: Optional[float],
+    crop=None,
 ) -> StickerResult:
     warnings: List[str] = []
     path = video.write_temp(data)
@@ -364,34 +365,31 @@ def _convert_video(
             raise ValueError(f"unsupported or corrupt media: {exc}") from exc
 
         duration = meta["duration"]
-        start = max(0.0, float(trim_start or 0.0))
-        end = float(trim_end) if trim_end is not None else (duration or start + 1.0)
-        if duration:
-            end = min(end, duration)
-        if end <= start:
-            end = min(duration, start + config.WHATSAPP_MAX_DURATION_MS / 1000) or start + 1.0
-
         cap_seconds = config.WHATSAPP_MAX_DURATION_MS / 1000
-        if end - start > cap_seconds:
+        start, end = video.clip_bounds(meta, trim_start, trim_end)
+        requested_end = float(trim_end) if trim_end is not None else duration
+        if requested_end - start > cap_seconds:
             warnings.append(
                 f"clip trimmed to {cap_seconds:.0f}s "
                 f"(WhatsApp animated stickers cap at ~{cap_seconds:.0f}s)"
             )
-            end = start + cap_seconds
         span = max(end - start, 0.05)
 
-        target_fps = float(fps or min(meta["fps"], config.DEFAULT_TARGET_FPS))
+        target_fps = video.number(fps if fps is not None else min(meta["fps"], config.DEFAULT_TARGET_FPS), "Frame rate", 0.1, 120)
         target_fps = max(config.MIN_TARGET_FPS, min(target_fps, config.WHATSAPP_MAX_FPS))
 
         if not keep_animation:
-            frames = video.extract_frames(path, start, start + span, 1, 1, size)
+            frames = video.extract_frames(path, start, start + span, 1, 1, size, crop=crop)
             if not frames:
                 raise ValueError("no frames could be extracted from the video")
             static = _encode_static(_fit(frames[0], size, padding), config.STATIC_MAX_BYTES)
             return StickerResult(static, size, size, False, 1, True, warnings, "video")
 
         wanted = min(max(int(round(span * target_fps)), 2), max_frames)
-        frames = video.extract_frames(path, start, end, target_fps, wanted, size)
+        # Sample across the whole selection instead of truncating its tail when
+        # the frame budget is lower than duration * fps.
+        target_fps = min(target_fps, wanted / span)
+        frames = video.extract_frames(path, start, end, target_fps, wanted, size, crop=crop)
         if not frames:
             raise ValueError("no frames could be extracted from the video")
         if len(frames) == 1:
@@ -417,6 +415,7 @@ def convert(
     trim_start: Optional[float] = None,
     trim_end: Optional[float] = None,
     fps: Optional[float] = None,
+    crop=None,
 ) -> StickerResult:
     """Turn arbitrary media bytes into a 512x512 WhatsApp sticker."""
     ensure_webp()
@@ -427,7 +426,7 @@ def convert(
     if image is not None:
         return _convert_image(image, padding, max_frames, keep_animation, size)
     return _convert_video(
-        data, padding, max_frames, keep_animation, size, trim_start, trim_end, fps
+        data, padding, max_frames, keep_animation, size, trim_start, trim_end, fps, crop
     )
 
 

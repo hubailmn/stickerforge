@@ -57,7 +57,7 @@ def _read_local(path: str, max_bytes: int) -> bytes:
         return handle.read()
 
 
-def _get_following_redirects(source: str, timeout: int, max_bytes: int) -> bytes:
+def _get_following_redirects(source: str, timeout: int, max_bytes: int, headers=None) -> bytes:
     """GET with redirects followed manually so every hop passes the host guard.
 
     requests' automatic redirects would let a public URL bounce the server into
@@ -65,6 +65,7 @@ def _get_following_redirects(source: str, timeout: int, max_bytes: int) -> bytes
     """
     session = _session()
     url = source
+    headers = {"User-Agent": config.USER_AGENT, **(headers or {})}
     for _ in range(MAX_REDIRECTS + 1):
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
@@ -76,14 +77,17 @@ def _get_following_redirects(source: str, timeout: int, max_bytes: int) -> bytes
                 timeout=timeout,
                 stream=True,
                 allow_redirects=False,
-                headers={"User-Agent": config.USER_AGENT},
+                headers=headers,
             )
         except requests.RequestException as exc:
             raise FetchError(f"request failed: {exc}") from exc
 
         with response:
             if response.is_redirect and "Location" in response.headers:
-                url = urljoin(url, response.headers["Location"])
+                target = urljoin(url, response.headers["Location"])
+                if urlparse(target).netloc != parsed.netloc:
+                    headers = {k: v for k, v in headers.items() if k.lower() not in ("cookie", "authorization")}
+                url = target
                 continue
             if response.status_code >= 400:
                 raise FetchError(f"HTTP {response.status_code} for {source}")
@@ -114,6 +118,7 @@ def fetch(
     timeout: int = config.FETCH_TIMEOUT,
     max_bytes: int = config.MAX_DOWNLOAD_BYTES,
     allow_local: bool = True,
+    headers=None,
 ) -> bytes:
     """Return the raw bytes for a URL, file:// URL, or local path.
 
@@ -135,7 +140,7 @@ def fetch(
     if not parsed.hostname:
         raise FetchError(f"invalid URL: {source}")
 
-    return _get_following_redirects(source, timeout, max_bytes)
+    return _get_following_redirects(source, timeout, max_bytes, headers)
 
 
 def is_remote(source: str) -> bool:

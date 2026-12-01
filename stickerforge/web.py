@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
+import mimetypes
 import os
 import re
 import secrets
+import subprocess
 import threading
 import time
 from collections import OrderedDict
@@ -18,7 +21,8 @@ from PIL import Image
 
 from . import config, video
 from .converter import RESAMPLE, as_animated, as_static, convert, ensure_webp
-from .fetcher import FetchError, fetch
+from .fetcher import FetchError
+from .platforms import fetch_media
 from .pack import build_archive, build_cover, plan_pack_sizes, resolve_kinds, sticker_filename
 
 
@@ -163,6 +167,7 @@ def create_app() -> Flask:
     app.config["MAX_CONTENT_LENGTH"] = config.MAX_DOWNLOAD_BYTES * config.MAX_STICKERS
     packs = ExpiringStore()
     sources = ExpiringStore()
+    clips = ExpiringStore(max_bytes=128 * 1024 * 1024)
     # Conversion is CPU-bound (WebP encoding). A shared, bounded pool keeps
     # concurrent builds from oversubscribing the CPU or memory.
     convert_pool = ThreadPoolExecutor(max_workers=config.BUILD_WORKERS, thread_name_prefix="convert")
@@ -212,6 +217,7 @@ def create_app() -> Flask:
             "fps": round(meta["fps"], 2),
             "width": meta["width"],
             "height": meta["height"],
+            "has_audio": meta["has_audio"],
             "thumb": thumb,
             "label": label,
         }
@@ -219,7 +225,7 @@ def create_app() -> Flask:
     def load_input(kind: str, item) -> bytes:
         """Read one input. URLs are web input, so local paths are never allowed."""
         if kind == "url":
-            return fetch(item, allow_local=False)
+            return fetch_media(item)
         return item.read(config.MAX_DOWNLOAD_BYTES + 1)
 
     def analyze_input(kind: str, item):
@@ -229,7 +235,7 @@ def create_app() -> Flask:
             if len(data) > config.MAX_DOWNLOAD_BYTES:
                 raise FetchError("upload exceeds size limit")
             return label, data, analyze_bytes(data, label), None
-        except (FetchError, ValueError) as exc:
+        except (FetchError, ValueError, video.VideoError, subprocess.TimeoutExpired) as exc:
             return label, None, None, str(exc)
 
     def gather_inputs():
@@ -268,7 +274,8 @@ def create_app() -> Flask:
                 {"data": data, "thumb": thumb, "info": info},
                 nbytes=len(data) + len(thumb or b""),
             )
-            results.append({"sid": sid, **info, "thumb_url": f"/api/source/{sid}/thumb.png"})
+            results.append({"sid": sid, **info, "thumb_url": f"/api/source/{sid}/thumb.png",
+                            "media_url": f"/api/source/{sid}/media"})
         if not results:
             return jsonify(error="Nothing could be read.", warnings=warnings), 400
         return jsonify({"sources": results, "warnings": warnings, "max_stickers": config.MAX_STICKERS})
@@ -282,6 +289,99 @@ def create_app() -> Flask:
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    @app.get("/api/source/<sid>/media")
+    def api_source_media(sid):
+        record = sources.get(sid)
+        if not record:
+            return jsonify(error="Source expired. Add it again."), 404
+        data = record["data"]
+        mime = mimetypes.guess_type(record["info"]["label"])[0] or "application/octet-stream"
+        # A user-supplied filename must never turn stored media into active HTML.
+        if not mime.startswith(("video/", "audio/")) and mime not in (
+            "image/png", "image/jpeg", "image/gif", "image/webp"
+        ):
+            mime = "application/octet-stream"
+        if data[4:8] == b"ftyp":
+            mime = "audio/mp4" if record["info"]["kind"] == "audio" else "video/mp4"
+        elif data[:4] == b"\x1aE\xdf\xa3":
+            mime = "audio/webm" if record["info"]["kind"] == "audio" else "video/webm"
+        elif data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+            mime = "audio/wav"
+        elif data[:4] == b"OggS":
+            mime = "audio/ogg"
+        elif data[:4] == b"fLaC":
+            mime = "audio/flac"
+        response = send_file(io.BytesIO(data), mimetype=mime, conditional=True,
+                             etag=hashlib.sha256(data).hexdigest())
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @app.post("/api/audio")
+    def api_audio():
+        upload = request.files.get("file")
+        url = request.form.get("url", "").strip()
+        if not (upload and upload.filename) and not url:
+            return jsonify(error="Choose an audio/video file or paste a sound URL."), 400
+        label = upload.filename if upload and upload.filename else url
+        try:
+            data = upload.read(config.MAX_DOWNLOAD_BYTES + 1) if upload and upload.filename else fetch_media(url, audio=True)
+            if len(data) > config.MAX_DOWNLOAD_BYTES:
+                raise ValueError("Sound exceeds the 50 MB limit.")
+            path = video.write_temp(data)
+            try:
+                meta = video.probe_media(path)
+            finally:
+                os.unlink(path)
+            if not meta["has_audio"] or meta["duration"] <= 0:
+                raise ValueError("This file has no usable audio track. Choose another sound.")
+            sid = secrets.token_hex(8)
+            info = dict(kind="audio", label=label, duration=meta["duration"])
+            sources.put(sid, dict(data=data, info=info), nbytes=len(data))
+            return jsonify(sid=sid, **info, media_url=f"/api/source/{sid}/media")
+        except (FetchError, ValueError, video.VideoError, subprocess.TimeoutExpired) as exc:
+            return jsonify(error=str(exc)), 400
+
+    @app.post("/api/clip")
+    def api_clip():
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            return jsonify(error="Send clip settings as a JSON object."), 400
+        if not isinstance(payload.get("sid", ""), str) or not isinstance(payload.get("audio_sid", ""), str):
+            return jsonify(error="Video and sound IDs must be strings."), 400
+        record = sources.get(payload.get("sid", ""))
+        if not record:
+            return jsonify(error="Video expired. Add it again."), 404
+        if record["info"]["kind"] != "video":
+            return jsonify(error="Choose a video to edit."), 400
+        sound = None
+        if payload.get("audio_mode") == "custom":
+            sound = sources.get(payload.get("audio_sid", ""))
+            if not sound:
+                return jsonify(error="Sound expired or missing. Add your sound again."), 400
+        settings = {key: payload[key] for key in (
+            "trim_start", "trim_end", "crop", "fps", "audio_mode", "audio_start", "volume", "padding"
+        ) if key in payload}
+        try:
+            data = convert_pool.submit(video.render_clip, record["data"],
+                                       audio_data=sound["data"] if sound else None, **settings).result()
+        except (ValueError, video.VideoError, subprocess.TimeoutExpired) as exc:
+            return jsonify(error=str(exc)), 400
+        clip_id = secrets.token_hex(8)
+        clips.put(clip_id, dict(data=data), nbytes=len(data))
+        return jsonify(preview_url=f"/api/clip/{clip_id}", download_url=f"/api/clip/{clip_id}?download=1",
+                       size=len(data), format="mp4", whatsapp_sticker_audio=False)
+
+    @app.get("/api/clip/<clip_id>")
+    def api_clip_media(clip_id):
+        record = clips.get(clip_id)
+        if not record:
+            return jsonify(error="Clip expired. Render the preview again."), 404
+        response = send_file(io.BytesIO(record["data"]), mimetype="video/mp4", conditional=True,
+                             as_attachment=request.args.get("download") == "1", download_name="stickerforge-clip.mp4")
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     def convert_job(job):
         try:
             return convert(
@@ -292,8 +392,9 @@ def create_app() -> Flask:
                 trim_start=job.get("trim_start"),
                 trim_end=job.get("trim_end"),
                 fps=job.get("fps"),
+                crop=job.get("crop"),
             ), None
-        except (FetchError, ValueError) as exc:
+        except (FetchError, ValueError, video.VideoError, subprocess.TimeoutExpired) as exc:
             return None, str(exc)
 
     def build_packs(title, author, jobs, warnings):
@@ -306,7 +407,8 @@ def create_app() -> Flask:
         seen_content = {}
         unique_jobs = []
         for job in jobs:
-            digest = hashlib.sha256(job["data"]).hexdigest()
+            edits = {key: job.get(key) for key in ("trim_start", "trim_end", "fps", "crop", "keep_animation")}
+            digest = hashlib.sha256(job["data"] + json.dumps(edits, sort_keys=True).encode()).hexdigest()
             if digest in seen_content:
                 warnings.append(f"{job['label']}: duplicate of {seen_content[digest]}, skipped")
                 continue
@@ -409,6 +511,9 @@ def create_app() -> Flask:
                     warnings.append(f"{entry.get('label', 'source')}: expired, re-analyze")
                     continue
                 info = record["info"]
+                if info["kind"] == "audio":
+                    warnings.append("Audio sources cannot be added to a silent sticker pack.")
+                    continue
                 jobs.append(
                     {
                         "data": record["data"],
@@ -419,6 +524,7 @@ def create_app() -> Flask:
                         "trim_start": entry.get("trim_start"),
                         "trim_end": entry.get("trim_end"),
                         "fps": entry.get("fps"),
+                        "crop": entry.get("crop"),
                     }
                 )
         else:
@@ -452,6 +558,8 @@ def create_app() -> Flask:
 
         if not jobs:
             return jsonify(error="Add at least one image, GIF, or video.", warnings=warnings), 400
+        if request.is_json and any(entry.get("audio_mode") in ("original", "custom") for entry in payload.get("sources", [])):
+            warnings.append("WhatsApp WebP sticker packs are silent. Use the editor's MP4 download to keep sound.")
         records = build_packs(title, author, jobs, warnings)
         if not records:
             return jsonify(error="No stickers could be created.", warnings=warnings), 400

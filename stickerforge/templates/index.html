@@ -16,7 +16,7 @@
   <section class="panel">
     <h2>1 &middot; Add sources</h2>
     <label class="field">
-      <span>URLs <em>images, GIFs, or video (mp4/webm/mov), one per line</em></span>
+      <span>URLs <em>images, GIFs, direct videos, or public YouTube/platform links; one per line</em></span>
       <textarea id="urls" rows="4" placeholder="https://example.com/cat.gif&#10;https://example.com/clip.mp4"></textarea>
     </label>
     <label class="field">
@@ -24,7 +24,8 @@
       <input id="files" type="file" accept="image/*,video/*,.gif,.webp,.png,.jpg,.jpeg,.mp4,.mov,.webm" multiple>
     </label>
     <button id="add" class="secondary">Add sources</button>
-    <p id="status" class="status"></p>
+    <p id="status" class="status" role="status" aria-live="polite"></p>
+    <p class="format-note"><strong>Video + sound editor</strong> Trim up to 10 seconds, crop, and use the video’s sound or add your own. Download edits as MP4 with sound. WhatsApp <code>.wastickers</code> packs use WebP and are silent; native sound-sticker import is not available here.</p>
 
     <div id="counter" class="counter"></div>
     <div id="sources" class="sources"></div>
@@ -41,7 +42,7 @@
       </div>
     </details>
 
-    <button id="build" class="primary">Build pack</button>
+    <button id="build" class="primary">Build silent sticker pack</button>
   </section>
 
   <section class="panel">

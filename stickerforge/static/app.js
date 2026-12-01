@@ -73,10 +73,7 @@ async function addSources() {
   const skipped = requested.length - fresh.length;
   const form = new FormData();
   form.append("urls", fresh.join("\n"));
-  const local = {};
   for (const file of files) {
-    const objectUrl = URL.createObjectURL(file);
-    local[file.name] = objectUrl;
     form.append("files", file);
   }
 
@@ -87,16 +84,18 @@ async function addSources() {
     const response = await fetch("/api/analyze", { method: "POST", body: form });
     const data = await response.json();
     if (!response.ok) {
-      setStatus(data.error || "Could not read sources.", "error");
+      setStatus([data.error || "Could not read sources.", ...(data.warnings || [])].join(" "), "error");
       return;
     }
     for (const source of data.sources) {
-      const isUrl = /^https?:\/\//i.test(source.label);
-      source._src = local[source.label] || (isUrl ? source.label : null);
+      source._src = source.media_url;
       source.trim_start = 0;
-      source.trim_end = source.kind === "video" ? source.duration : 0;
+      source.trim_end = source.kind === "video" ? Math.min(source.duration, 10) : 0;
       source.fps = source.kind === "video" ? 12 : null;
       source.keep_animation = true;
+      source.audio_mode = source.has_audio ? "original" : "mute";
+      source.audio_start = 0;
+      source.volume = 1;
       state.sources.push(source);
     }
     $("urls").value = "";
@@ -236,8 +235,8 @@ function videoTimeline(source) {
     playsinline: true,
   });
 
-  const startOut = h("span", { class: "trim-val" });
-  const endOut = h("span", { class: "trim-val" });
+  const startOut = h("input", { class: "trim-val", type: "number", min: 0, max: duration, step: 0.05, "aria-label": "Clip start in seconds" });
+  const endOut = h("input", { class: "trim-val", type: "number", min: 0.05, max: duration, step: 0.05, "aria-label": "Clip end in seconds" });
   const spanOut = h("span", { class: "trim-span" });
   const framesOut = h("span", { class: "trim-frames" });
 
@@ -248,6 +247,7 @@ function videoTimeline(source) {
     max: duration,
     step: 0.05,
     value: source.trim_start,
+    "aria-label": "Clip start",
   });
   const endRange = h("input", {
     type: "range",
@@ -256,39 +256,52 @@ function videoTimeline(source) {
     max: duration,
     step: 0.05,
     value: source.trim_end,
+    "aria-label": "Clip end",
   });
 
   const sync = () => {
-    if (source.trim_end <= source.trim_start) source.trim_end = source.trim_start + 0.1;
+    source.trim_start = Math.max(0, Math.min(source.trim_start, duration - 0.05));
+    source.trim_end = Math.min(duration, source.trim_start + 10, Math.max(source.trim_end, source.trim_start + 0.05));
     startRange.value = source.trim_start;
     endRange.value = source.trim_end;
-    startOut.textContent = fmtTime(source.trim_start);
-    endOut.textContent = fmtTime(source.trim_end);
+    startOut.value = source.trim_start.toFixed(2);
+    endOut.value = source.trim_end.toFixed(2);
     const span = source.trim_end - source.trim_start;
-    spanOut.textContent = `${span.toFixed(1)}s`;
-    spanOut.classList.toggle("over", span > 10);
-    spanOut.title = span > 10 ? "WhatsApp caps animated stickers at ~10s; it will be trimmed" : "";
+    spanOut.textContent = `${span.toFixed(2)}s / 10s max`;
     framesOut.textContent = `~${Math.max(2, Math.round(span * source.fps))} frames`;
+    source._invalidateClip?.();
   };
 
-  startRange.addEventListener("input", () => {
-    source.trim_start = Math.min(parseFloat(startRange.value), source.trim_end - 0.1);
+  const setStart = (value) => {
+    source.trim_start = Math.max(0, Math.min(Number(value) || 0, duration - 0.05));
+    if (source.trim_end <= source.trim_start) source.trim_end = Math.min(duration, source.trim_start + 10);
     sync();
-  });
-  endRange.addEventListener("input", () => {
-    source.trim_end = Math.max(parseFloat(endRange.value), source.trim_start + 0.1);
+  };
+  const setEnd = (value) => {
+    source.trim_end = Math.min(duration, Math.max(Number(value) || 0, source.trim_start + 0.05));
+    source.trim_start = Math.max(source.trim_start, source.trim_end - 10);
     sync();
-  });
+  };
+  startRange.addEventListener("input", () => setStart(startRange.value));
+  endRange.addEventListener("input", () => setEnd(endRange.value));
+  startOut.addEventListener("change", () => setStart(startOut.value));
+  endOut.addEventListener("change", () => setEnd(endOut.value));
 
   video.addEventListener("timeupdate", () => {
-    if (video.currentTime > source.trim_end) video.currentTime = source.trim_start;
-    if (video.currentTime < source.trim_start - 0.2) video.currentTime = source.trim_start;
+    if (!video.paused && !video.seeking && video.currentTime >= source.trim_end) {
+      video.pause();
+      video.currentTime = source.trim_start;
+    }
+  });
+  video.addEventListener("play", () => {
+    if (video.currentTime < source.trim_start || video.currentTime >= source.trim_end) video.currentTime = source.trim_start;
   });
 
   const fpsSelect = h(
     "select",
     {
       class: "fps-select",
+      "aria-label": "Target frame rate",
       onchange: (event) => {
         source.fps = parseFloat(event.target.value);
         sync();
@@ -302,7 +315,8 @@ function videoTimeline(source) {
   const timeline = h(
     "div",
     { class: "timeline" },
-    video,
+    h("p", { class: "editor-hint" }, "Source playback · trim up to 10 seconds, then render to see your crop and sound."),
+    h("div", { class: "crop-stage", style: `aspect-ratio: ${source.width} / ${source.height}` }, video),
     h(
       "div",
       { class: "trim-row" },
@@ -316,8 +330,7 @@ function videoTimeline(source) {
           type: "button",
           title: "Use playhead as start",
           onclick: () => {
-            source.trim_start = Math.min(video.currentTime, source.trim_end - 0.1);
-            sync();
+            setStart(video.currentTime);
           },
         },
         "\u25c0"
@@ -336,8 +349,7 @@ function videoTimeline(source) {
           type: "button",
           title: "Use playhead as end",
           onclick: () => {
-            source.trim_end = Math.max(video.currentTime, source.trim_start + 0.1);
-            sync();
+            setEnd(video.currentTime);
           },
         },
         "\u25b6"
@@ -354,7 +366,132 @@ function videoTimeline(source) {
     )
   );
   sync();
+  timeline.append(clipEditor(source, video, timeline.querySelector(".crop-stage")));
   return timeline;
+}
+
+function clipSettings(source) {
+  return {
+    sid: source.sid, trim_start: source.trim_start, trim_end: source.trim_end,
+    fps: source.fps, crop: source.crop || null, audio_mode: source.audio_mode,
+    audio_sid: source.audio?.sid, audio_start: source.audio_start, volume: source.volume,
+    padding: Number($("padding").value) || 0,
+  };
+}
+
+function clipEditor(source, original, stage) {
+  const editor = h("div", { class: "clip-editor" });
+  const status = h("p", { class: "editor-hint", role: "status", "aria-live": "polite" });
+  const result = h("div", { class: "clip-result", hidden: true });
+  let revision = 0;
+  source._invalidateClip = () => {
+    revision++;
+    if (!result.hidden) {
+      result.querySelector("video")?.pause();
+      result.hidden = true;
+      status.textContent = "Settings changed. Render again to update your preview and download.";
+    }
+  };
+  const overlay = h("div", { class: "crop-frame", hidden: !source.crop, "aria-hidden": "true" });
+  stage.append(overlay);
+  const cropState = source._cropState ||= { mode: "fit", zoom: 1, x: 0.5, y: 0.5 };
+  const cropControls = h("div", { class: "crop-controls", hidden: cropState.mode === "fit" });
+  const updateCrop = () => {
+    cropControls.hidden = cropState.mode === "fit";
+    overlay.hidden = cropControls.hidden;
+    if (cropControls.hidden) source.crop = null;
+    else {
+      const side = Math.min(source.width, source.height) / cropState.zoom;
+      const width = side / source.width, height = side / source.height;
+      source.crop = { width, height, x: (1 - width) * cropState.x, y: (1 - height) * cropState.y };
+      Object.assign(overlay.style, { left: `${source.crop.x * 100}%`, top: `${source.crop.y * 100}%`,
+        width: `${width * 100}%`, height: `${height * 100}%` });
+    }
+    source._invalidateClip();
+  };
+  const cropSelect = h("select", { "aria-label": "Video crop", onchange: (event) => { cropState.mode = event.target.value; updateCrop(); } },
+    h("option", { value: "fit", selected: cropState.mode === "fit" }, "Fit entire video"),
+    h("option", { value: "square", selected: cropState.mode === "square" }, "Crop to square"));
+  editor.append(h("label", { class: "field" }, h("span", {}, "Video crop"), cropSelect));
+  for (const [key, label, min, max, step] of [["zoom", "Crop zoom", 1, 3, 0.05], ["x", "Horizontal position", 0, 1, 0.01], ["y", "Vertical position", 0, 1, 0.01]]) {
+    cropControls.append(h("label", { class: "editor-slider" }, h("span", {}, label),
+      h("input", { type: "range", min, max, step, value: cropState[key], "aria-label": label,
+        oninput: (event) => { cropState[key] = Number(event.target.value); updateCrop(); } })));
+  }
+  editor.append(cropControls);
+  updateCrop();
+
+  const custom = h("div", { hidden: source.audio_mode !== "custom", class: "custom-audio" });
+  const audioName = h("p", { class: "editor-hint" }, source.audio ? source.audio.label : "No custom sound added yet.");
+  const audioPlayer = h("audio", { controls: true, preload: "metadata", hidden: !source.audio, src: source.audio?.media_url });
+  const offset = h("input", { type: "number", min: 0, max: source.audio ? Math.max(0, source.audio.duration - 0.05) : 0,
+    step: 0.05, value: source.audio_start, oninput: (event) => { source.audio_start = Number(event.target.value); source._invalidateClip(); } });
+  const soundUrl = h("input", { type: "url", placeholder: "YouTube, platform, or direct audio/video URL", "aria-label": "Custom sound URL" });
+  const soundFile = h("input", { type: "file", accept: "audio/*,video/*,.mp3,.wav,.m4a,.ogg,.opus,.flac,.mp4,.webm" });
+  const importSound = async (file) => {
+    if (!file && !soundUrl.value.trim()) { status.textContent = "Choose a file or paste a sound URL first."; return; }
+    const form = new FormData();
+    if (file) form.append("file", file); else form.append("url", soundUrl.value.trim());
+    importButton.disabled = soundFile.disabled = true;
+    status.textContent = "Reading sound…";
+    try {
+      const response = await fetch("/api/audio", { method: "POST", body: form });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not import sound.");
+      source.audio = data;
+      source.audio_start = 0;
+      offset.value = 0;
+      offset.max = Math.max(0, data.duration - 0.05);
+      audioName.textContent = `${data.label} · ${fmtTime(data.duration)}`;
+      audioPlayer.src = data.media_url;
+      audioPlayer.hidden = false;
+      source._invalidateClip();
+      status.textContent = "Sound ready. Choose its starting point, then render your preview.";
+    } catch (error) { status.textContent = error.message; }
+    finally { importButton.disabled = soundFile.disabled = false; }
+  };
+  const importButton = h("button", { class: "secondary", type: "button", onclick: () => importSound() }, "Import sound from link");
+  soundFile.addEventListener("change", () => { if (soundFile.files[0]) importSound(soundFile.files[0]); });
+  custom.append(h("label", { class: "field" }, h("span", {}, "Upload your sound (or a video with sound)"), soundFile),
+    h("label", { class: "field" }, h("span", {}, "Or import sound from a link"), soundUrl), importButton, audioName, audioPlayer,
+    h("label", { class: "field" }, h("span", {}, "Sound starts at (seconds)"), offset),
+    h("p", { class: "editor-hint" }, "Sound starts with the clip. Shorter audio is padded with silence; longer audio is trimmed."));
+  const volumeOut = h("output", {}, `${Math.round(source.volume * 100)}%`);
+  const volumeControl = h("label", { class: "editor-slider", hidden: source.audio_mode === "mute" }, h("span", {}, "Volume"),
+    h("input", { type: "range", min: 0, max: 2, step: 0.05, value: source.volume, "aria-label": "Volume", oninput: (event) => {
+      source.volume = Number(event.target.value); volumeOut.textContent = `${Math.round(source.volume * 100)}%`;
+      original.volume = Math.min(source.volume, 1); source._invalidateClip();
+    } }), volumeOut);
+  original.muted = source.audio_mode !== "original";
+  editor.append(h("label", { class: "field" }, h("span", {}, "Sound for MP4 export"),
+    h("select", { "aria-label": "Sound for MP4 export", onchange: (event) => {
+      source.audio_mode = event.target.value;
+      custom.hidden = source.audio_mode !== "custom";
+      volumeControl.hidden = source.audio_mode === "mute";
+      original.muted = source.audio_mode !== "original";
+      audioPlayer.pause(); source._invalidateClip();
+    } }, h("option", { value: "original", selected: source.audio_mode === "original", disabled: !source.has_audio }, source.has_audio ? "Use video sound" : "Video has no audio"),
+    h("option", { value: "custom", selected: source.audio_mode === "custom" }, "Add my own sound"),
+    h("option", { value: "mute", selected: source.audio_mode === "mute" }, "Mute"))), custom, volumeControl);
+  const renderButton = h("button", { class: "secondary", type: "button", onclick: async () => {
+    renderButton.disabled = true;
+    original.pause(); audioPlayer.pause();
+    const currentRevision = revision;
+    status.textContent = "Rendering your cropped clip and sound…";
+    try {
+      const response = await fetch("/api/clip", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(clipSettings(source)) });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not render clip.");
+      if (revision !== currentRevision) { status.textContent = "Settings changed during rendering. Render again for the latest edits."; return; }
+      result.replaceChildren(h("video", { controls: true, playsinline: true, preload: "metadata", src: data.preview_url, "aria-label": "Edited MP4 preview" }),
+        h("a", { class: "secondary clip-download", href: data.download_url }, `Download MP4 · ${fmtBytes(data.size)}`));
+      result.hidden = false;
+      status.textContent = "Preview ready. MP4 keeps your sound; WhatsApp sticker packs are silent.";
+    } catch (error) { status.textContent = error.message; }
+    finally { renderButton.disabled = false; }
+  } }, "Render clip preview");
+  editor.append(renderButton, status, result);
+  return editor;
 }
 
 async function build() {
@@ -374,6 +511,8 @@ async function build() {
       trim_end: source.kind === "video" ? source.trim_end : null,
       fps: source.kind === "video" ? source.fps : null,
       keep_animation: source.keep_animation !== false,
+      crop: source.crop || null,
+      audio_mode: source.kind === "video" ? source.audio_mode : "mute",
     })),
   };
 
@@ -603,6 +742,7 @@ function sendSticker(sticker) {
 document.addEventListener("DOMContentLoaded", () => {
   $("add").addEventListener("click", addSources);
   $("build").addEventListener("click", build);
+  $("padding").addEventListener("input", () => state.sources.forEach((source) => source._invalidateClip?.()));
   $("download").addEventListener("click", () => {
     if (state.packId) window.location = `/api/pack/${state.packId}/download`;
   });
